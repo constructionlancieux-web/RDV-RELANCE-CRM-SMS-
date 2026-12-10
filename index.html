@@ -181,7 +181,10 @@ function remplir(tpl,d){return tpl.replace(/\{bonjour\}/g,bonjour(d)).replace(/\
 
 /* ================== MOTEUR ================== */
 function ageFiche(d){return jours(parseFR(d.creation)||today(),today())}
-function flux(d){ if(STATUTS_Q.includes(d.statut))return "Q";
+// Une relance programmée à la main reste active même si le dossier passe en « Abandon … » dans le CRM
+function fluxProgramme(d){for(const f of ["V","D","Q"]){const h=S.hist[d.id+"|"+f]; if(h&&h.suiviDate&&!h.stop) return f} return null}
+function flux(d){ if(/^abandon/i.test(d.statut))return fluxProgramme(d);
+  if(STATUTS_Q.includes(d.statut))return "Q";
   if(STATUTS_D.includes(d.statut)){
     const enCours=S.hist[d.id+"|D"]; // un devis déjà relancé normalement continue sa séquence : pas de doublon
     if(ageFiche(d)>S.regl.vieuxApres && !(enCours&&enCours.etapes.length)) return "V";
@@ -278,7 +281,7 @@ function programmerSuivi(d,f,code,dateIso,note){
   const h=H(d,f); delete h.stop; delete h.report; delete h.force;
   h.suiviDate=dateIso; h.suiviPose=iso(today()); h.suiviNote=note||""; h.suivis=[];
   if(code==1)h.action="Client toujours intéressé : relance prévue le "+fmt(fromIso(dateIso));
-  if(code==2)h.action="Projet reporté : mettre la Relance Date du CRM au "+fmt(fromIso(dateIso));
+  if(code==2)h.action="Projet reporté : tu peux le passer en « Abandon projet » dans le CRM, l'appli le ressortira le "+fmt(fromIso(dateIso));
   if(code==1||code==2){memoCRM(d,code,{date:dateIso,note}); finReponse(h);}
   else {flash="📅 "+d.nom+" : relance de suivi programmée le "+fmtC(fromIso(dateIso))+"."; touch(h);save();render();}
 }
@@ -313,7 +316,7 @@ function memoCRM(d,code,opt){ opt=opt||{};
   const lib={1:"1 · Toujours d'actualité",2:"2 · Reporté",3:"3 · Abandonné"}[code];
   const dateRel=opt.date?fmt(fromIso(opt.date)):"";
   const action={1:"Laisser en « Échange devis » (ou « Relance Échange devis ») et mettre la Relance Date au "+dateRel+". L'appli enverra un SMS de suivi à cette date.",
-    2:"Mettre la Relance Date du CRM au "+dateRel+". L'appli le relancera d'elle-même à cette date.",
+    2:"Tu peux passer le dossier en « Abandon projet » dans le CRM : l'appli le ressortira quand même le "+dateRel+" avec un SMS de suivi.",
     3:"Passer le dossier en « Abandon projet » dans le CRM."}[code];
   const lignes=[["Client",nomC],["Téléphone",d.tel],["Ville",d.ville+" ("+d.cp+")"],["Statut CRM actuel",d.statut],
     ["Montant du devis",d.montant?d.montant.replace(/\s*€\s*$/,"")+" €":"—"],["Date de la fiche",d.creation],["Réponse du client",lib],...(opt.note?[["Ce qu'il a dit",opt.note]]:[]),...(dateRel?[["Relance prévue le",dateRel]]:[]),["À faire dans le CRM",action]];
@@ -424,6 +427,7 @@ function carte(it,i,L){
   const H_=S.hist[hkey(d,f)]; if(H_&&H_.note)p.raison=(p.raison?p.raison+" · ":"")+H_.note; if(cle=="D3"&&!parseFR(d.validite))cle="D2";
   const txt=remplir(S.regl.templates[cle],d);
   const chips=[`<span class="chip step">${esc(p.etape.lib)}</span>`,`<span class="chip">${esc(d.statut)}</span>`];
+  if(/^abandon/i.test(d.statut))chips.push(`<span class="chip warn">En abandon dans le CRM, relance gardée par l'appli</span>`);
   if(p.suivi&&!p.nbS)chips.push(`<span class="chip">A répondu le ${fmt(p.dernier)}</span>`); else if(n>0)chips.push(`<span class="chip warn">Pas de réponse depuis le ${fmt(p.dernier)}</span>`);
   if(d.montant)chips.push(`<span class="chip">${esc(d.montant.replace(/\s*€\s*$/,""))} €</span>`);
   if(f=="D"&&parseFR(d.validite))chips.push(`<span class="chip">devis valable jusqu'au ${fmt(parseFR(d.validite))}</span>`);
