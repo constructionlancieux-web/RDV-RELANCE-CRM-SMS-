@@ -58,6 +58,7 @@ nav button.on .count{background:var(--bleu);color:#fff}
   <nav>
     <button data-tab="jour" class="on">À envoyer<span class="count" id="cJour">0</span></button>
     <button data-tab="envoyes">Envoyés<span class="count" id="cEnv">0</span></button>
+    <button data-tab="vieux">Vieux devis<span class="count" id="cVieux">0</span></button>
     <button data-tab="fini">À traiter<span class="count" id="cFini">0</span></button>
     <button data-tab="reglages">Réglages</button>
   </nav>
@@ -75,6 +76,9 @@ const DEFAULTS = {
   ecartMinTel: 3,         // jamais 2 messages au même numéro en moins de X jours
   devisDelai1: 10,        // 1re relance devis X jours après création de la fiche
   devisAgeMax: 120,       // devis sans date de validité : ignorés au-delà de X jours
+  vieuxApres: 60,         // devis de plus de X jours -> onglet « Vieux devis »
+  vieuxAgeMax: 730,       // vieux devis : ignorés au-delà de X jours
+  maxVieuxParJour: 10,
   templates: {
     Q1: "{bonjour}\nStéphane Renaud, conseiller Ouest Eco Logis. Je viens de prendre connaissance de votre demande concernant l'isolation par l'extérieur de votre maison à {ville}.\nAfin de préparer au mieux votre projet, pourriez-vous m'indiquer par SMS 2 ou 3 disponibilités pour un rendez-vous chez vous (environ 1h) ? Vous pouvez aussi m'appeler directement au 06 45 62 42 85.\nNos réalisations : "+FB+"\nNotre site : "+SITE+"\nBien cordialement,\nStéphane Renaud",
     Q2: "{bonjour}\nJe me permets de revenir vers vous au sujet de votre projet d'isolation extérieure à {ville}. Quels jours et horaires vous arrangeraient pour que je passe vous présenter la solution et prendre les mesures ? Une simple réponse par SMS suffit.\nBien cordialement,\n"+SIGN,
@@ -82,6 +86,8 @@ const DEFAULTS = {
     Q4: "{bonjour}\nSans nouvelles de votre part, je suppose que votre projet d'isolation n'est plus d'actualité pour le moment. Je reste bien entendu disponible si vous souhaitez en reparler : 06 45 62 42 85.\nBonne continuation,\nStéphane Renaud – Ouest Eco Logis",
     D1: "{bonjour}\nAvez-vous pu prendre connaissance du devis d'isolation extérieure que je vous ai transmis pour votre maison à {ville} ? Je reste disponible pour répondre à vos questions ou revoir certains points ensemble.\nBien cordialement,\n"+SIGN,
     D2: "{bonjour}\nJe reviens vers vous au sujet de votre devis d'isolation extérieure. Avez-vous avancé dans votre réflexion ? Si certains points vous font hésiter (budget, délais, finitions), n'hésitez pas à m'en parler, nous pourrons en discuter ensemble.\nBien cordialement,\n"+SIGN,
+    V1: "{bonjour}\nStéphane Renaud, Ouest Eco Logis. Je vous avais transmis en {mois_devis} un devis pour l'isolation extérieure de votre maison à {ville}. Afin de mettre à jour mon suivi, pourriez-vous me dire où en est votre projet en répondant simplement :\n1 – Toujours d'actualité\n2 – Reporté (à quelle échéance ?)\n3 – Abandonné\nVotre réponse, même courte, m'est précieuse. Merci d'avance !\nStéphane Renaud – 06 45 62 42 85",
+    V2: "{bonjour}\nSans retour de votre part, je clôturerai votre dossier d'isolation extérieure d'ici une semaine. Si votre projet est toujours d'actualité, une simple réponse « 1 » suffit pour que je le garde ouvert.\nBien cordialement,\nStéphane Renaud – Ouest Eco Logis – 06 45 62 42 85",
     D3: "{bonjour}\nPour information, votre devis d'isolation extérieure est valable jusqu'au {validite}. Si vous souhaitez en profiter ou en discuter avant cette date, je reste joignable au 06 45 62 42 85.\nBien cordialement,\nStéphane Renaud – Ouest Eco Logis"
   }
 };
@@ -92,7 +98,9 @@ const SEQ = {
        {k:"Q4",lib:"Relance 4 · dernier message"} ],
   D: [ {k:"D1",lib:"Relance devis 1"},
        {k:"D2",lib:"Relance devis 2"},
-       {k:"D3",lib:"Relance devis 3 · fin de validité"} ]
+       {k:"D3",lib:"Relance devis 3 · fin de validité"} ],
+  V: [ {k:"V1",lib:"Vieux devis · question 1/2/3"},
+       {k:"V2",lib:"Vieux devis · dernière relance"} ]
 };
 const STATUTS_Q = ["Contact qualifié"];
 const STATUTS_D = ["Échange devis","Relance Échange devis"];
@@ -152,10 +160,17 @@ function bonjour(d){const p=(d.prenom||"").trim();const n=cap(d.nom);
   if(p.length>1 && !/^x$/i.test(p)) return "Bonjour "+cap(p)+" "+n+",";
   return "Bonjour Madame, Monsieur "+n+",";}
 function remplir(tpl,d){return tpl.replace(/\{bonjour\}/g,bonjour(d)).replace(/\{ville\}/g,cap(d.ville))
-  .replace(/\{prenom\}/g,cap(d.prenom)).replace(/\{nom\}/g,cap(d.nom)).replace(/\{validite\}/g,fmt(parseFR(d.validite)));}
+  .replace(/\{prenom\}/g,cap(d.prenom)).replace(/\{nom\}/g,cap(d.nom)).replace(/\{validite\}/g,fmt(parseFR(d.validite)))
+  .replace(/\{mois_devis\}/g,(parseFR(d.creation)||today()).toLocaleDateString("fr-FR",{month:"long",year:"numeric"}));}
 
 /* ================== MOTEUR ================== */
-function flux(d){ if(STATUTS_Q.includes(d.statut))return "Q"; if(STATUTS_D.includes(d.statut))return "D"; return null }
+function ageFiche(d){return jours(parseFR(d.creation)||today(),today())}
+function flux(d){ if(STATUTS_Q.includes(d.statut))return "Q";
+  if(STATUTS_D.includes(d.statut)){
+    const enCours=S.hist[d.id+"|D"]; // un devis déjà relancé normalement continue sa séquence : pas de doublon
+    if(ageFiche(d)>S.regl.vieuxApres && !(enCours&&enCours.etapes.length)) return "V";
+    return "D"; }
+  return null }
 function hkey(d,f){return d.id+"|"+f}
 function dernierContactTel(tel){let last=null;
   for(const k in S.hist){ if(k.split("|")[0]!==tel)continue;
@@ -180,14 +195,15 @@ function prochaine(d){
   const seq=SEQ[f]; const n=h.etapes.length; const R=S.regl;
   const der = n? fromIso(h.etapes[n-1].date) : null;
   const v=parseFR(d.validite); const creation=parseFR(d.creation)||t;
+  if(f=="V" && n==0 && ageFiche(d)>R.vieuxAgeMax) return {etat:"hors"};
   if(f=="D"){
     if(n==0 && v && v<t) return {etat:"hors"};
     if(n==0 && !v && jours(creation,t)>R.devisAgeMax) return {etat:"hors"};
     if(n>0 && v && v<t) return {etat:"fini",flux:f,n,dernier:der,raison:"Devis expiré le "+fmt(v)+" sans réponse : appel ou « Abandon projet » ?"};
   }
-  if(n>=seq.length) return {etat:"fini",flux:f,n,dernier:der,raison:f=="Q"?"Aucune réponse après "+n+" messages : passer en « Abandon contact » dans le CRM":"Aucune réponse après "+n+" relances devis : appel ou « Abandon projet » ?"};
+  if(n>=seq.length) return {etat:"fini",flux:f,n,dernier:der,raison:f=="Q"?"Aucune réponse après "+n+" messages : passer en « Abandon contact » dans le CRM":f=="V"?"Vieux devis sans réponse : passer en « Abandon projet » dans le CRM":"Aucune réponse après "+n+" relances devis : appel ou « Abandon projet » ?"};
   const etape=seq[n];
-  let date = n? addJ(der,R.delaiRelance) : (f=="Q"? t : addJ(creation,R.devisDelai1));
+  let date = n? addJ(der,R.delaiRelance) : (f=="D"? addJ(creation,R.devisDelai1) : t);
   let raison="";
   const rc=parseFR(d.relanceDate); if(rc && rc>date){date=rc;raison="Date de relance CRM"}
   const ri=rappelParInfos(d.infos); if(ri && ri>date){date=ri;raison="« rappeler le … » dans les infos"}
@@ -198,16 +214,18 @@ function prochaine(d){
   return {etat: date<=t?"due":"attente", etape, date, flux:f, raison, n, dernier:der};
 }
 function calculer(){
-  const res={jour:[],envoyes:[],programmes:[],fini:[]};
+  const res={jour:[],envoyes:[],programmes:[],fini:[],vieux:[],vieuxEnv:[]};
   for(const d of S.dossiers){
     const p=prochaine(d); if(p.etat=="hors"||p.etat=="stop")continue;
     const it={d,p};
+    if(p.flux=="V"){ if(p.etat=="due")res.vieux.push(it); else if(p.etat=="fini")res.fini.push(it); else if(p.n>0)res.vieuxEnv.push(it); continue; }
     if(p.etat=="due")res.jour.push(it);
     else if(p.etat=="fini")res.fini.push(it);
     else if(p.n>0)res.envoyes.push(it);
     else res.programmes.push(it);
   }
   res.jour.sort((a,b)=>(a.p.n-b.p.n)||(a.p.flux==b.p.flux?0:a.p.flux=="Q"?-1:1)||(a.p.date-b.p.date));
+  res.vieux.sort((a,b)=>(b.p.n-a.p.n)||(ageFiche(a.d)-ageFiche(b.d))); res.vieuxEnv.sort((a,b)=>a.p.date-b.p.date);
   res.envoyes.sort((a,b)=>a.p.date-b.p.date); res.programmes.sort((a,b)=>a.p.date-b.p.date);
   return res;
 }
@@ -221,6 +239,14 @@ function stopper(d,f,raison){const h=H(d,f);h.stop=raison+" le "+fmt(today());to
 function reprendre(k){const h=S.hist[k];if(h){delete h.stop;h.stopOff=Date.now();touch(h);save();render()}}
 function reporter(d,f,n){const h=H(d,f);h.report=iso(addJ(today(),n));touch(h);save();render()}
 function relancerMaintenant(d,f){const h=H(d,f);delete h.report;h.force=iso(today());touch(h);save();render()}
+function reponse(d,f,code){const h=H(d,f);
+  if(code==1){h.stop="Toujours intéressé";h.action="Client intéressé : le rappeler pour avancer sur le devis"}
+  else if(code==3){h.stop="Projet abandonné (réponse client)";h.action="Passer en « Abandon projet » dans le CRM"}
+  else if(code==2){const m=prompt("Projet reporté : relancer dans combien de mois ?","6"); if(m===null)return;
+    const nb=Math.max(1,parseInt(m)||6); h.etapes=[]; h.report=iso(addJ(today(),Math.round(nb*30.4))); delete h.stop; delete h.action;
+    h.note="Reporté de "+nb+" mois le "+fmt(today())}
+  touch(h);save();render();}
+function actionFaite(k){const h=S.hist[k];if(h){delete h.action;touch(h);save();render()}}
 function smsHref(tel,txt){return "sms:"+tel+"?body="+encodeURIComponent(txt)}
 
 /* ================== SYNCHRO GITHUB (ordi <-> téléphone) ================== */
@@ -300,10 +326,11 @@ function blocImport(){
 }
 function horsCreneau(){const n=new Date();const h=n.getHours();return n.getDay()==0||h<9||h>=19}
 let courant=[];
-function carte(it,i){
+function carte(it,i,L){
   const {d,p}=it; const f=p.flux; const n=p.n;
   const ancien = f=="Q" && n==0 && jours(parseFR(d.creation)||today(),today())>7;
-  let cle=ancien?"Q2":p.etape.k; if(cle=="D3"&&!parseFR(d.validite))cle="D2";
+  let cle=ancien?"Q2":p.etape.k;
+  const H_=S.hist[hkey(d,f)]; if(H_&&H_.note)p.raison=(p.raison?p.raison+" · ":"")+H_.note; if(cle=="D3"&&!parseFR(d.validite))cle="D2";
   const txt=remplir(S.regl.templates[cle],d);
   const chips=[`<span class="chip step">${esc(p.etape.lib)}</span>`,`<span class="chip">${esc(d.statut)}</span>`];
   if(n>0)chips.push(`<span class="chip warn">Pas de réponse depuis le ${fmt(p.dernier)}</span>`);
@@ -318,56 +345,73 @@ function carte(it,i){
     ${d.infos?`<div class="infos">${esc(d.infos)}</div>`:""}
     <textarea id="t${i}">${esc(txt)}</textarea>
     <div class="btns">
-      ${p.etape.appel?`<a class="btn main" href="tel:${esc(d.tel)}" data-act="appel" data-i="${i}">📞 Appeler</a>`:""}
-      <a class="btn ${p.etape.appel?"":"main"}" href="#" data-act="sms" data-i="${i}">📩 ${p.etape.appel?"SMS si pas de réponse":"Ouvrir le SMS"}</a>
+      ${p.etape.appel?`<a class="btn main" href="tel:${esc(d.tel)}" data-act="appel" data-i="${i}" data-l="${L}">📞 Appeler</a>`:""}
+      <a class="btn ${p.etape.appel?"":"main"}" href="#" data-act="sms" data-i="${i}" data-l="${L}">📩 ${p.etape.appel?"SMS si pas de réponse":"Ouvrir le SMS"}</a>
     </div>
     <div class="btns" id="conf${i}" style="display:none">
       <span class="done">Message parti ?</span>
-      <button class="btn ok small" data-act="ok" data-i="${i}">✅ Oui → Envoyés</button>
-      <button class="btn small" data-act="non" data-i="${i}">Non</button>
+      <button class="btn ok small" data-act="ok" data-i="${i}" data-l="${L}">✅ Oui → Envoyés</button>
+      <button class="btn small" data-act="non" data-i="${i}" data-l="${L}">Non</button>
     </div>
+    ${f=="V"?`<div class="btns"><span class="hint" style="align-self:center">Réponse du client :</span>
+      <button class="btn ok small" data-act="r1" data-i="${i}" data-l="${L}">1 · Toujours d'actualité</button>
+      <button class="btn small" data-act="r2" data-i="${i}" data-l="${L}">2 · Reporté</button>
+      <button class="btn small" data-act="r3" data-i="${i}" data-l="${L}">3 · Abandonné</button></div>`:""}
     <div class="btns">
-      <button class="btn small" data-act="rep" data-i="${i}">💬 A répondu</button>
-      <button class="btn small" data-act="rep3" data-i="${i}">⏸ Reporter 3 j</button>
-      <button class="btn small" data-act="pass" data-i="${i}">⏭ Déjà fait</button>
-      <button class="btn small" data-act="stop" data-i="${i}">🚫 Ne plus relancer</button>
+      <button class="btn small" data-act="rep" data-i="${i}" data-l="${L}">💬 A répondu</button>
+      <button class="btn small" data-act="rep3" data-i="${i}" data-l="${L}">⏸ Reporter 3 j</button>
+      <button class="btn small" data-act="pass" data-i="${i}" data-l="${L}">⏭ Déjà fait</button>
+      <button class="btn small" data-act="stop" data-i="${i}" data-l="${L}">🚫 Ne plus relancer</button>
     </div></div>`;
 }
-function ligneEnvoye(it,i){
+function ligneEnvoye(it,i,L){
   const {d,p}=it; const reste=jours(today(),p.date);
   return `<div class="row"><div><b>${esc(d.nom)}</b> ${esc(cap(d.prenom))}
     <div class="meta">${esc(d.ville)} · ${esc(SEQ[p.flux][p.n-1].lib)} envoyé le ${fmt(p.dernier)}</div>
     <div class="meta">➜ ${esc(p.etape.lib)} le <b>${fmtC(p.date)}</b> (dans ${reste} j)${p.raison?" · "+esc(p.raison):""}</div>
-    <div class="btns"><button class="btn ok small" data-env="rep" data-i="${i}">💬 A répondu (retirer)</button>
-    <button class="btn small" data-env="now" data-i="${i}">↻ Relancer maintenant</button></div></div></div>`;
+    <div class="btns">${p.flux=="V"?`<button class="btn ok small" data-env="r1" data-i="${i}" data-l="${L}">1 · Actualité</button><button class="btn small" data-env="r2" data-i="${i}" data-l="${L}">2 · Reporté</button><button class="btn small" data-env="r3" data-i="${i}" data-l="${L}">3 · Abandon</button>`:`<button class="btn ok small" data-env="rep" data-i="${i}" data-l="${L}">💬 A répondu (retirer)</button>`}
+    <button class="btn small" data-env="now" data-i="${i}" data-l="${L}">↻ Relancer maintenant</button></div></div></div>`;
 }
-let envCourant=[];
+let LISTES={j:[],e:[],v:[],ve:[]};
 function render(){
   const r=calculer(); const max=S.regl.maxParJour;
   document.getElementById("cJour").textContent=Math.min(r.jour.length,max);
   document.getElementById("cEnv").textContent=r.envoyes.length;
-  document.getElementById("cFini").textContent=r.fini.length;
+  document.getElementById("cVieux").textContent=Math.min(r.vieux.length,S.regl.maxVieuxParJour);
+  let nAct=0; for(const k in S.hist) if(S.hist[k].action)nAct++;
+  document.getElementById("cFini").textContent=r.fini.length+nAct;
   let html="";
   if(onglet=="jour"){
     html+=blocImport();
     if(!ghOk())html+=`<div class="banner bleu">💡 Pour importer sur l'ordi et retrouver tout sur le téléphone, règle la synchronisation dans <b>Réglages</b>.</div>`;
     if(horsCreneau())html+=`<div class="banner">⏰ En dehors du créneau conseillé (lun-sam, 9h-19h). Tu peux préparer, mais envoie plutôt plus tard.</div>`;
-    courant=r.jour.slice(0,max);
+    courant=r.jour.slice(0,max); LISTES.j=courant;
     if(!S.dossiers.length)html+=`<div class="empty">Importe ton export CRM pour voir les messages du jour.</div>`;
     else if(!courant.length)html+=`<div class="empty">👍 Rien à envoyer aujourd'hui.</div>`;
     else{ if(r.jour.length>max)html+=`<div class="banner">${r.jour.length} messages en attente : j'en affiche ${max} aujourd'hui (réglable), les autres viendront les jours suivants.</div>`;
-      html+=courant.map(carte).join(""); }
+      html+=courant.map((it,i)=>carte(it,i,"j")).join(""); }
   }
   else if(onglet=="envoyes"){
-    envCourant=r.envoyes;
+    const envCourant=r.envoyes; LISTES.e=envCourant;
     html+=`<div class="banner bleu">Messages envoyés sans réponse. Si le client répond, appuie sur <b>A répondu</b> pour le retirer. Sinon, il revient tout seul dans « À envoyer » au bout de ${S.regl.delaiRelance} jours avec la relance suivante. Il disparaît aussi tout seul quand le statut change dans le CRM.</div>`;
-    html+= envCourant.length? `<div class="card">`+envCourant.map(ligneEnvoye).join("")+`</div>` : `<div class="empty">Aucun message en attente de réponse.</div>`;
+    html+= envCourant.length? `<div class="card">`+envCourant.map((it,i)=>ligneEnvoye(it,i,"e")).join("")+`</div>` : `<div class="empty">Aucun message en attente de réponse.</div>`;
     if(r.programmes.length){html+=`<h2>Pas encore envoyés (programmés)</h2><div class="card">`+r.programmes.map(({d,p})=>`<div class="row"><div><b>${esc(d.nom)}</b> ${esc(cap(d.prenom))}<div class="meta">${esc(d.ville)} · ${esc(p.etape.lib)}${p.raison?" · "+esc(p.raison):""}</div></div><div class="right">${fmtC(p.date)}</div></div>`).join("")+`</div>`}
+  }
+  else if(onglet=="vieux"){
+    const mv=S.regl.maxVieuxParJour; LISTES.v=r.vieux.slice(0,mv); LISTES.ve=r.vieuxEnv;
+    html+=`<div class="banner bleu">Devis « Échange devis » de plus de ${Math.round(S.regl.vieuxApres/30)} mois (jusqu'à ${Math.round(S.regl.vieuxAgeMax/365*10)/10} ans). Le message demande au client de répondre <b>1</b> (toujours d'actualité), <b>2</b> (reporté) ou <b>3</b> (abandonné). Note sa réponse avec les boutons. Ces devis n'apparaissent jamais dans « À envoyer » : pas de doublon.</div>`;
+    if(r.vieux.length>mv)html+=`<div class="banner">${r.vieux.length} vieux devis à relancer : ${mv} par jour (réglable).</div>`;
+    html+= LISTES.v.length? LISTES.v.map((it,i)=>carte(it,i,"v")).join("") : `<div class="empty">Aucun vieux devis à relancer aujourd'hui.</div>`;
+    if(LISTES.ve.length)html+=`<h2>Envoyés, en attente de réponse</h2><div class="card">`+LISTES.ve.map((it,i)=>ligneEnvoye(it,i,"ve")).join("")+`</div>`;
   }
   else if(onglet=="fini"){
     html+=`<h2>À mettre à jour dans le CRM</h2>`;
     html+= r.fini.length? `<div class="card">`+r.fini.map(({d,p})=>`<div class="row"><div><b>${esc(d.nom)}</b> ${esc(cap(d.prenom))} · ${esc(d.tel)}<div class="meta">${esc(d.ville)} · ${esc(p.raison)}</div></div></div>`).join("")+`</div>`:`<div class="empty">Rien pour l'instant.</div>`;
     const actifs=new Map(S.dossiers.map(d=>[d.id,d]));
+    let na=0, ha="";
+    for(const k in S.hist){const h=S.hist[k]; if(!h.action)continue; const d=actifs.get(k.split("|").slice(0,2).join("|")); if(!d||!flux(d))continue; na++;
+      ha+=`<div class="row"><div><b>${esc(h.nom||"")}</b> ${esc(cap(h.prenom||""))} · ${esc(d.tel)}<div class="meta">${esc(d.ville)} · ${esc(h.action)}</div></div><button class="btn small" data-fait="${esc(k)}">✔ Fait</button></div>`;}
+    if(na)html=`<h2>Réponses des vieux devis</h2><div class="card">${ha}</div>`+html;
     html+=`<h2>Ont répondu / arrêtés</h2><div class="card">`; let n=0;
     for(const k in S.hist){const h=S.hist[k]; if(!h.stop)continue; const id=k.split("|").slice(0,2).join("|"); const d=actifs.get(id);
       if(!d||flux(d)!==k.split("|")[2])continue; n++;
@@ -387,10 +431,13 @@ function render(){
       <label>Sans réponse : relance suivante au bout de (jours)</label><input type="number" id="r_delaiRelance" value="${R.delaiRelance}">
       <label>Devis : 1re relance X jours après la fiche</label><input type="number" id="r_devisDelai1" value="${R.devisDelai1}">
       <label>Écart minimum entre 2 messages au même numéro (jours)</label><input type="number" id="r_ecartMinTel" value="${R.ecartMinTel}">
-      <label>Maximum de messages affichés par jour</label><input type="number" id="r_maxParJour" value="${R.maxParJour}"></div>
+      <label>Maximum de messages affichés par jour</label><input type="number" id="r_maxParJour" value="${R.maxParJour}">
+      <label>Vieux devis : à partir de (jours)</label><input type="number" id="r_vieuxApres" value="${R.vieuxApres}">
+      <label>Vieux devis : jusqu'à (jours) — 730 = 2 ans</label><input type="number" id="r_vieuxAgeMax" value="${R.vieuxAgeMax}">
+      <label>Vieux devis : maximum par jour</label><input type="number" id="r_maxVieuxParJour" value="${R.maxVieuxParJour}"></div>
       <div class="card set"><h2 style="margin-top:0">Textes des messages</h2>
-      <div class="hint">Mots remplacés automatiquement : {bonjour} {prenom} {nom} {ville} {validite}</div>
-      ${[...SEQ.Q,...SEQ.D].map(e=>`<label>${esc(e.lib)} ${e.k[0]=="Q"?"(contact qualifié)":""}</label><textarea id="tp_${e.k}">${esc(R.templates[e.k])}</textarea>`).join("")}
+      <div class="hint">Mots remplacés automatiquement : {bonjour} {prenom} {nom} {ville} {validite} {mois_devis}</div>
+      ${[...SEQ.Q,...SEQ.D,...SEQ.V].map(e=>`<label>${esc(e.lib)} ${e.k[0]=="Q"?"(contact qualifié)":""}</label><textarea id="tp_${e.k}">${esc(R.templates[e.k])}</textarea>`).join("")}
       <div class="btns"><button class="btn main" id="saveR">Enregistrer</button><button class="btn" id="resetT">Textes d'origine</button></div></div>
       <div class="card set"><h2 style="margin-top:0">Sauvegarde manuelle</h2>
       <div class="hint">Utile seulement si la synchronisation n'est pas réglée.</div>
@@ -404,26 +451,28 @@ function brancher(){
   if(z){z.ondragover=e=>{e.preventDefault();z.classList.add("drag")};z.ondragleave=()=>z.classList.remove("drag");
     z.ondrop=e=>{e.preventDefault();z.classList.remove("drag");const f=e.dataTransfer.files[0];if(f)importerFichier(f)}}
   app.querySelectorAll("[data-act]").forEach(b=>b.onclick=ev=>{
-    const i=+b.dataset.i; const {d,p}=courant[i]; const f=p.flux; const act=b.dataset.act;
+    const i=+b.dataset.i; const {d,p}=LISTES[b.dataset.l][i]; const f=p.flux; const act=b.dataset.act;
     if(act=="sms"){ev.preventDefault();window.location.href=smsHref(d.tel,document.getElementById("t"+i).value);document.getElementById("conf"+i).style.display="flex";}
     else if(act=="appel")document.getElementById("conf"+i).style.display="flex";
     else if(act=="ok")noter(d,f,p.etape.appel?"appel/sms":"sms");
     else if(act=="non")document.getElementById("conf"+i).style.display="none";
     else if(act=="rep")stopper(d,f,"A répondu");
+    else if(act=="r1")reponse(d,f,1); else if(act=="r2")reponse(d,f,2); else if(act=="r3")reponse(d,f,3);
     else if(act=="rep3")reporter(d,f,3);
     else if(act=="pass")noter(d,f,"passée");
     else if(act=="stop"){if(confirm("Ne plus relancer "+d.nom+" ?"))stopper(d,f,"Arrêté à la main")}
   });
-  app.querySelectorAll("[data-env]").forEach(b=>b.onclick=()=>{const {d,p}=envCourant[+b.dataset.i];
-    if(b.dataset.env=="rep")stopper(d,p.flux,"A répondu"); else relancerMaintenant(d,p.flux);});
+  app.querySelectorAll("[data-env]").forEach(b=>b.onclick=()=>{const {d,p}=LISTES[b.dataset.l][+b.dataset.i]; const a=b.dataset.env;
+    if(a=="rep")stopper(d,p.flux,"A répondu"); else if(a[0]=="r")reponse(d,p.flux,+a[1]); else relancerMaintenant(d,p.flux);});
+  app.querySelectorAll("[data-fait]").forEach(b=>b.onclick=()=>actionFaite(b.dataset.fait));
   app.querySelectorAll("[data-rep]").forEach(b=>b.onclick=()=>reprendre(b.dataset.rep));
   const gs=document.getElementById("g_save");
   if(gs)gs.onclick=()=>{GH={owner:g_owner.value.trim(),repo:g_repo.value.trim(),token:g_token.value.trim()};
     localStorage.setItem(KEYGH,JSON.stringify(GH)); shaDistant=null; synchro();};
   const sv=document.getElementById("saveR");
   if(sv)sv.onclick=()=>{const R=S.regl;
-    ["maxParJour","ecartMinTel","devisDelai1","delaiRelance"].forEach(k=>{const v=+document.getElementById("r_"+k).value;if(v>=0)R[k]=v});
-    [...SEQ.Q,...SEQ.D].forEach(e=>R.templates[e.k]=document.getElementById("tp_"+e.k).value);
+    ["maxParJour","ecartMinTel","devisDelai1","delaiRelance","vieuxApres","vieuxAgeMax","maxVieuxParJour"].forEach(k=>{const v=+document.getElementById("r_"+k).value;if(v>=0)R[k]=v});
+    [...SEQ.Q,...SEQ.D,...SEQ.V].forEach(e=>R.templates[e.k]=document.getElementById("tp_"+e.k).value);
     S.reglTs=Date.now(); save(); alert("Réglages enregistrés");};
   const rt=document.getElementById("resetT");
   if(rt)rt.onclick=()=>{if(confirm("Remettre les textes d'origine ?")){S.regl.templates=Object.assign({},DEFAULTS.templates);S.reglTs=Date.now();save();render()}};
