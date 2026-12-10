@@ -83,7 +83,9 @@ const DEFAULTS = {
   vieuxApres: 60,         // devis de plus de X jours -> onglet « Vieux devis »
   vieuxAgeMax: 730,       // vieux devis : ignorés au-delà de X jours
   maxVieuxParJour: 10,
-  delaiVieux: 7,          // vieux devis sans réponse : relance au bout de X jours
+  delaiVieux: 7,
+  mailUrl: "",            // adresse du script Google « Mémo CRM »
+  mailCle: "",          // vieux devis sans réponse : relance au bout de X jours
   templates: {
     Q1: "{bonjour}\nStéphane Renaud, conseiller Ouest Eco Logis. Je viens de prendre connaissance de votre demande concernant l'isolation par l'extérieur de votre maison à {ville}.\nAfin de préparer au mieux votre projet, pourriez-vous m'indiquer par SMS 2 ou 3 disponibilités pour un rendez-vous chez vous (environ 1h) ? Vous pouvez aussi m'appeler directement au 06 45 62 42 85.\nNos réalisations : "+FB+"\nNotre site : "+SITE+"\nBien cordialement,\nStéphane Renaud",
     Q2: "{bonjour}\nJe me permets de revenir vers vous au sujet de votre projet d'isolation extérieure à {ville}. Quels jours et horaires vous arrangeraient pour que je passe vous présenter la solution et prendre les mesures ? Une simple réponse par SMS suffit.\nBien cordialement,\n"+SIGN,
@@ -245,14 +247,50 @@ function stopper(d,f,raison){const h=H(d,f);h.stop=raison+" le "+fmt(today());to
 function reprendre(k){const h=S.hist[k];if(h){delete h.stop;h.stopOff=Date.now();touch(h);save();render()}}
 function reporter(d,f,n){const h=H(d,f);h.report=iso(addJ(today(),n));touch(h);save();render()}
 function relancerMaintenant(d,f){const h=H(d,f);delete h.report;h.force=iso(today());touch(h);save();render()}
-function reponse(d,f,code){const h=H(d,f);
+function reponse(d,f,code){const h=H(d,f); let nbMemo=0;
   if(code==1){h.stop="Toujours intéressé";h.action="Client intéressé : le rappeler pour avancer sur le devis"}
   else if(code==3){h.stop="Projet abandonné (réponse client)";h.action="Passer en « Abandon projet » dans le CRM"}
   else if(code==2){const m=prompt("Projet reporté : relancer dans combien de mois ?","6"); if(m===null)return;
-    const nb=Math.max(1,parseInt(m)||6); h.etapes=[]; h.report=iso(addJ(today(),Math.round(nb*30.4))); delete h.stop; delete h.action;
+    const nb=Math.max(1,parseInt(m)||6); nbMemo=nb; h.etapes=[]; h.report=iso(addJ(today(),Math.round(nb*30.4))); delete h.stop; delete h.action;
     h.note="Reporté de "+nb+" mois le "+fmt(today())}
+  memoCRM(d,code,nbMemo);
+  flash=(S.regl.mailUrl&&S.regl.mailCle)?"📧 Réponse notée : un mémo part sur s.renaud@ouest-eco-logis.fr.":"Réponse notée. (Pour recevoir un mémo par e-mail, règle « Mémo CRM » dans Réglages.)";
   touch(h);save();render();}
 function actionFaite(k){const h=S.hist[k];if(h){delete h.action;touch(h);save();render()}}
+/* ================== MÉMO CRM PAR E-MAIL ================== */
+const KEYMAIL="relancesSMS_mails";
+let fileMails=[]; try{fileMails=JSON.parse(localStorage.getItem(KEYMAIL))||[]}catch(e){}
+function saveMails(){try{localStorage.setItem(KEYMAIL,JSON.stringify(fileMails))}catch(e){}}
+function memoCRM(d,code,nbMois){
+  const nomC=cap(d.prenom)+" "+d.nom;
+  const lib={1:"1 · Toujours d'actualité",2:"2 · Reporté"+(nbMois?" de "+nbMois+" mois":""),3:"3 · Abandonné"}[code];
+  const dateRel=nbMois?fmt(addJ(today(),Math.round(nbMois*30.4))):"";
+  const action={1:"Rappeler le client pour relancer le devis. Le laisser en « Échange devis » (ou « Relance Échange devis »).",
+    2:"Mettre la Relance Date du CRM au "+dateRel+". L'appli le relancera d'elle-même à cette date.",
+    3:"Passer le dossier en « Abandon projet » dans le CRM."}[code];
+  const lignes=[["Client",nomC],["Téléphone",d.tel],["Ville",d.ville+" ("+d.cp+")"],["Statut CRM actuel",d.statut],
+    ["Montant du devis",d.montant?d.montant.replace(/\s*€\s*$/,"")+" €":"—"],["Date de la fiche",d.creation],["Réponse du client",lib],["À faire dans le CRM",action]];
+  const texte="Mémo CRM – réponse notée le "+new Date().toLocaleString("fr-FR")+"\n\n"+lignes.map(l=>l[0]+" : "+l[1]).join("\n")+"\n\n— Appli Relances SMS";
+  const html=`<div style="font-family:Arial,sans-serif;font-size:14px;color:#1b2533"><div style="background:#0a4f9c;color:#fff;padding:12px 16px;border-radius:8px 8px 0 0;font-size:16px"><b>Mémo CRM</b> · ${esc(nomC)} · ${esc(lib)}</div>
+    <table style="border-collapse:collapse;width:100%;max-width:560px;border:1px solid #dbe4f0">${lignes.map((l,i)=>`<tr style="background:${i%2?"#fff":"#f3f7fc"}"><td style="padding:8px 12px;color:#6b7685;width:170px">${esc(l[0])}</td><td style="padding:8px 12px;${l[0].startsWith("À faire")?"font-weight:bold;color:#0a4f9c":""}">${esc(l[1])}</td></tr>`).join("")}</table>
+    <p style="color:#6b7685;font-size:12px">Réponse notée le ${esc(new Date().toLocaleString("fr-FR"))} dans l'appli Relances SMS.</p></div>`;
+  fileMails.push({sujet:"Mémo CRM – "+d.nom+" ("+d.ville+") : "+lib,texte,html,id:Date.now()+"-"+Math.random()});
+  saveMails(); envoyerMails();
+}
+let envoiMailsEnCours=false;
+async function envoyerMails(){
+  const R=S.regl; if(!R.mailUrl||!R.mailCle||!fileMails.length||envoiMailsEnCours)return;
+  envoiMailsEnCours=true;
+  while(fileMails.length){
+    const m=fileMails[0]; let ok=false;
+    try{const r=await fetch(R.mailUrl,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({cle:R.mailCle,sujet:m.sujet,texte:m.texte,html:m.html})});
+      const j=await r.json(); ok=!!j.ok; if(!ok)console.warn("Mémo CRM :",j.erreur);}catch(e){console.warn("Mémo CRM hors ligne",e)}
+    if(!ok)break; fileMails.shift(); saveMails();
+  }
+  envoiMailsEnCours=false; majEtatMail();
+}
+function majEtatMail(){const el=document.getElementById("etatMail"); if(el)el.textContent=fileMails.length?("⏳ "+fileMails.length+" mémo(s) en attente d'envoi (pas de réseau ou script non réglé)"):"✓ Aucun mémo en attente";}
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState=="visible")envoyerMails()});
 function smsHref(tel,txt){return "sms:"+tel+"?body="+encodeURIComponent(txt)}
 
 /* ================== SYNCHRO GITHUB (ordi <-> téléphone) ================== */
@@ -340,7 +378,7 @@ function carte(it,i,L){
   const txt=remplir(S.regl.templates[cle],d);
   const chips=[`<span class="chip step">${esc(p.etape.lib)}</span>`,`<span class="chip">${esc(d.statut)}</span>`];
   if(n>0)chips.push(`<span class="chip warn">Pas de réponse depuis le ${fmt(p.dernier)}</span>`);
-  if(d.montant)chips.push(`<span class="chip">${esc(d.montant)} €</span>`);
+  if(d.montant)chips.push(`<span class="chip">${esc(d.montant.replace(/\s*€\s*$/,""))} €</span>`);
   if(f=="D"&&parseFR(d.validite))chips.push(`<span class="chip">devis valable jusqu'au ${fmt(parseFR(d.validite))}</span>`);
   if(ancien)chips.push(`<span class="chip warn">Fiche de plus de 7 jours : texte de relance</span>`);
   if(p.raison)chips.push(`<span class="chip warn">${esc(p.raison)}</span>`);
@@ -438,6 +476,12 @@ function render(){
       <label>Dépôt privé</label><input type="text" id="g_repo" value="${esc(GH.repo)}">
       <label>Jeton d'accès (token)</label><input type="password" id="g_token" value="${esc(GH.token)}" placeholder="github_pat_…">
       <div class="btns"><button class="btn main" id="g_save">Enregistrer et synchroniser</button></div></div>
+      <div class="card set"><h2 style="margin-top:0">Mémo CRM par e-mail</h2>
+      <div class="hint">Quand tu notes une réponse 1, 2 ou 3 sur un vieux devis, un mail part de construction.lancieux@gmail.com vers s.renaud@ouest-eco-logis.fr.</div>
+      <label>Adresse du script Google (se termine par /exec)</label><input type="text" id="m_url" value="${esc(R.mailUrl)}" placeholder="https://script.google.com/macros/s/…/exec">
+      <label>Clé</label><input type="password" id="m_cle" value="${esc(R.mailCle)}">
+      <div class="btns"><button class="btn main" id="m_save">Enregistrer</button><button class="btn" id="m_test">📧 Envoyer un mail de test</button></div>
+      <div class="hint" id="etatMail" style="margin-top:8px"></div></div>
       <div class="card set"><h2 style="margin-top:0">Rythme</h2>
       <label>Sans réponse : relance suivante au bout de (jours)</label><input type="number" id="r_delaiRelance" value="${R.delaiRelance}">
       <label>Devis : 1re relance X jours après la fiche</label><input type="number" id="r_devisDelai1" value="${R.devisDelai1}">
@@ -483,6 +527,13 @@ function brancher(){
   const gs=document.getElementById("g_save");
   if(gs)gs.onclick=()=>{GH={owner:g_owner.value.trim(),repo:g_repo.value.trim(),token:g_token.value.trim()};
     localStorage.setItem(KEYGH,JSON.stringify(GH)); shaDistant=null; synchro();};
+  const ms=document.getElementById("m_save");
+  if(ms)ms.onclick=()=>{S.regl.mailUrl=m_url.value.trim();S.regl.mailCle=m_cle.value.trim();S.reglTs=Date.now();save();envoyerMails();alert("Mémo CRM enregistré")};
+  const mt=document.getElementById("m_test");
+  if(mt)mt.onclick=async()=>{S.regl.mailUrl=m_url.value.trim();S.regl.mailCle=m_cle.value.trim();S.reglTs=Date.now();save();
+    fileMails.push({sujet:"Test Mémo CRM – appli Relances SMS",texte:"Le mémo CRM fonctionne.",html:"<p>Le mémo CRM fonctionne ✅</p>",id:"test"+Date.now()});saveMails();
+    await envoyerMails(); alert(fileMails.length?"Échec : vérifie l'adresse du script et la clé.":"Mail de test envoyé à s.renaud@ouest-eco-logis.fr");};
+  majEtatMail();
   const sv=document.getElementById("saveR");
   if(sv)sv.onclick=()=>{const R=S.regl;
     ["maxParJour","ecartMinTel","devisDelai1","delaiRelance","vieuxApres","vieuxAgeMax","maxVieuxParJour","delaiVieux"].forEach(k=>{const v=+document.getElementById("r_"+k).value;if(v>=0)R[k]=v});
@@ -496,7 +547,7 @@ function brancher(){
   const im=document.getElementById("imp");
   if(im)im.onchange=async e=>{const f=e.target.files[0];if(!f)return;try{const o=JSON.parse(await f.text());if(o.hist)S.hist=o.hist;if(o.regl)S.regl=Object.assign(S.regl,o.regl);save();render();alert("Sauvegarde restaurée")}catch(err){alert("Fichier invalide")}};
 }
-render(); synchro();
+render(); synchro(); envoyerMails();
 </script>
 </body>
 </html>
